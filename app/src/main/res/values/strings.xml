@@ -1,0 +1,42 @@
+<resources>
+    <string name="app_name">LuciPay Verify</string>
+    <string name="status_active">Monitoring payment messages</string>
+    <string name="status_permission_needed">SMS permission is needed</string>
+    <string name="permission_denied">SMS permission was denied. Grant it in Settings to capture payments.</string>
+    <string name="grant_permission">Grant SMS permission</string>
+    <string name="refresh">Refresh</string>
+    <string name="sync_now">Sync now</string>
+    <string name="settings">Settings</string>
+    <string name="empty_state">No payment messages captured yet.</string>
+    <string name="tx_label">Transaction</string>
+    <string name="amount_label">Amount</string>
+    <string name="payer_label">Payer</string>
+    <string name="time_label">Time</string>
+
+    <string name="settings_title">LuciCorp settings</string>
+    <string name="settings_intro">Connect this phone to the LuciCorp payment verification API.</string>
+    <string name="base_url_label">API base URL</string>
+    <string name="base_url_hint">http://192.168.1.50:8001</string>
+    <string name="username_label">Username</string>
+    <string name="password_label">Password</string>
+    <string name="show_password">Show password</string>
+    <string name="sync_minutes_label">Sync interval (minutes)</string>
+    <string name="save_settings">Save</string>
+    <string name="test_connection">Test connection</string>
+    <string name="settings_saved">Settings saved</string>
+    <string name="connection_ok">Connected as %1$s</string>
+    <string name="connection_failed">Connection failed: %1$s</string>
+    <string name="invalid_settings">Enter a base URL, username, password and a sync interval from 1 to 1440.</string>
+
+    <string name="sync_idle">LuciCorp sync: not configured</string>
+    <string name="sync_running">LuciCorp sync: running…</string>
+    <string name="sync_success">LuciCorp sync: %1$s</string>
+    <string name="sync_error">LuciCorp sync failed: %1$s</string>
+
+    <string name="match_not_verified">Not verified</string>
+    <string name="match_matched">Matched</string>
+    <string name="match_mismatch">Mismatch</string>
+    <string name="match_no_expected">No expected payment</string>
+    <string name="match_failed">Sync failed</string>
+    <string name="match_unsupported">Unsupported method</string>
+</resources>
