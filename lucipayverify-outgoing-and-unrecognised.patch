@@ -1,0 +1,1254 @@
+diff --git a/README.md b/README.md
+index bad290c..eef7e6c 100644
+--- a/README.md
++++ b/README.md
+@@ -103,10 +103,34 @@ The main screen shows sync status and a verification badge on each payment.
+ 
+ ## Current parser support
+ 
+-Only received-money M-Pesa SMS is implemented. Sent/paybill M-Pesa and bank
+-transfer formats are deferred until sample messages are provided.
++Messages are accepted only from the sender `MPESA`. Three transaction formats are
++recognised, and every message is classified by direction:
++
++| Direction | Format |
++| --- | --- |
++| Incoming | `You have received Ksh.. from NAME PHONE on ..` |
++| Outgoing to an account | `Ksh.. sent to NAME for account ACCOUNT on ..` |
++| Outgoing to a phone | `Ksh.. sent to NAME PHONE on ..` |
++
++- Outgoing messages are stored locally and shown in the list with an *Outgoing*
++  tag. They are **never** sent for verification.
++- A message that starts with a transaction ID followed by `Confirmed` but matches no
++  known format (for example Pay Bill, till, airtime, withdrawal, reversal) is stored
++  with only its transaction ID and first amount and tagged *Unrecognised*. The count
++  appears in the sync status line. The SMS text is never stored.
++- Multipart SMS are reassembled per sender before parsing.
++- Pay Bill, Buy Goods, airtime, withdrawal and Fuliza formats are deferred until
++  sample messages are provided.
++
++### Payer phone format
++
++LuciCorp compares masked phones as plain strings, so the cashier must enter the
++payer phone at the till as `07XX***XXX` (for example `0788***805`). The app converts
++numbers that arrive unmasked (`788348805`, `0788348805`, `254788348805`) to this
++form before matching and before calling `/payments/verify`. Outgoing recipient
++phones and phone-like accounts are masked the same way before storage.
+ 
+ ## Test results
+ 
+-- Android unit tests: 4 passed (`./gradlew testDebugUnitTest`)
++- Android unit tests: `./gradlew testDebugUnitTest` (parser, phone and SMS-reassembly tests)
+ - Backend tests: 33 passed (`pytest -q` in `pharmacore-serverless`)
+diff --git a/app/src/main/java/com/lucicorp/payverify/ParsedSms.java b/app/src/main/java/com/lucicorp/payverify/ParsedSms.java
+new file mode 100644
+index 0000000..98106a2
+--- /dev/null
++++ b/app/src/main/java/com/lucicorp/payverify/ParsedSms.java
+@@ -0,0 +1,52 @@
++package com.lucicorp.payverify;
++
++import com.lucicorp.payverify.model.Payment;
++import com.lucicorp.payverify.model.SentPayment;
++
++import java.math.BigDecimal;
++
++/**
++ * Result of classifying one SMS from the trusted M-Pesa sender.
++ *
++ * <p>{@link Kind#UNRECOGNISED} means the message is an M-Pesa transaction
++ * confirmation (transaction ID followed by "Confirmed") that no known pattern
++ * matched. Only the transaction ID and, if present, the first amount are kept.
++ */
++public final class ParsedSms {
++
++    public enum Kind { INCOMING, OUTGOING, UNRECOGNISED }
++
++    public final Kind kind;
++    public final String transactionId;
++    public final String smsSender;
++    /** Set when {@link #kind} is INCOMING. */
++    public final Payment incoming;
++    /** Set when {@link #kind} is OUTGOING. */
++    public final SentPayment outgoing;
++    /** First amount found in an UNRECOGNISED message; may be null. */
++    public final BigDecimal amount;
++
++    private ParsedSms(Kind kind, String transactionId, String smsSender,
++                      Payment incoming, SentPayment outgoing, BigDecimal amount) {
++        this.kind = kind;
++        this.transactionId = transactionId;
++        this.smsSender = smsSender;
++        this.incoming = incoming;
++        this.outgoing = outgoing;
++        this.amount = amount;
++    }
++
++    static ParsedSms incoming(Payment payment) {
++        return new ParsedSms(Kind.INCOMING, payment.transactionId, payment.smsSender,
++                payment, null, payment.amount);
++    }
++
++    static ParsedSms outgoing(SentPayment payment) {
++        return new ParsedSms(Kind.OUTGOING, payment.transactionId(), payment.smsSender(),
++                null, payment, payment.amount());
++    }
++
++    static ParsedSms unrecognised(String transactionId, BigDecimal amount, String smsSender) {
++        return new ParsedSms(Kind.UNRECOGNISED, transactionId, smsSender, null, null, amount);
++    }
++}
+diff --git a/app/src/main/java/com/lucicorp/payverify/PaymentParser.java b/app/src/main/java/com/lucicorp/payverify/PaymentParser.java
+index 106c7cd..1a28cb1 100644
+--- a/app/src/main/java/com/lucicorp/payverify/PaymentParser.java
++++ b/app/src/main/java/com/lucicorp/payverify/PaymentParser.java
+@@ -1,6 +1,8 @@
+ package com.lucicorp.payverify;
+ 
+ import com.lucicorp.payverify.model.Payment;
++import com.lucicorp.payverify.model.SentPayment;
++import com.lucicorp.payverify.util.PhoneUtils;
+ 
+ import java.math.BigDecimal;
+ import java.time.LocalDateTime;
+@@ -13,35 +15,55 @@ import java.util.regex.Matcher;
+ import java.util.regex.Pattern;
+ 
+ /**
+- * Parses M-Pesa person-to-person SMS confirmations ("received" and "sent").
+- * Both methods return {@code null} when the message is not a recognised,
+- * trusted, well-formed confirmation.
++ * Classifies and parses M-Pesa transaction SMS from the trusted sender.
++ *
++ * <p>Supported formats (see PaymentParserTest for samples):
++ * <ol>
++ *   <li>incoming: {@code You have received Ksh.. from NAME PHONE on ..}</li>
++ *   <li>outgoing to an account: {@code Ksh.. sent to NAME for account ACCOUNT on ..}</li>
++ *   <li>outgoing to a phone: {@code Ksh.. sent to NAME PHONE on ..}</li>
++ * </ol>
++ * The account pattern is tried before the phone pattern so that a 12-digit account
++ * is never mistaken for a recipient phone. Phone numbers are stored in the
++ * canonical mask form (see {@link PhoneUtils#canonicalMask}).
+  */
+ public final class PaymentParser {
+ 
+-    /** Sender ID of genuine M-Pesa messages. Adjust if your SMS source reports it differently. */
++    /** Sender ID of genuine M-Pesa messages. */
+     static final String EXPECTED_SENDER = "MPESA";
+     private static final int MAX_BODY_LENGTH = 1000;
+     private static final ZoneId EAT = ZoneId.of("Africa/Nairobi");
+ 
+     private static final String ID = "([A-Z0-9]{10})";
++    private static final String CONFIRMED = " (?i:confirmed)\\.\\s*";
+     private static final String AMT = "((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})";
+-    private static final String PHONE = "(\\d{4}\\*{3}\\d{3}|\\d{9,12})";
++    private static final String PHONE = "(\\d{4}\\*{3}\\d{3}|0[17]\\d{8}|[17]\\d{8}|254[17]\\d{8})";
+     private static final String DATE = "(\\d{2}/\\d{2}/\\d{2})";
+     private static final String TIME = "(\\d{1,2}:\\d{2} [AP]M)";
+     private static final String TAIL = " on " + DATE + " at " + TIME
+             + "\\.? New M-PESA balance is Ksh" + AMT + "\\.";
++    private static final String COST = "(?: Transaction cost, Ksh" + AMT + "\\.)?";
++
++    /** A transaction confirmation: 10-character ID then "Confirmed" (any case). */
++    private static final Pattern TRANSACTION_START =
++            Pattern.compile("^" + ID + " (?i:confirmed)\\b");
+ 
+     // groups: 1 id, 2 amount, 3 payer, 4 phone, 5 date, 6 time, 7 balance
+-    private static final Pattern RECEIVED = Pattern.compile(
+-            "^" + ID + " Confirmed\\.\\s*You have received Ksh" + AMT
++    private static final Pattern INCOMING = Pattern.compile(
++            "^" + ID + CONFIRMED + "You have received Ksh" + AMT
+                     + " from (.+?) " + PHONE + TAIL);
+ 
+-    // groups: 1 id, 2 amount, 3 recipient, 4 phone, 5 date, 6 time, 7 balance, 8 cost (optional)
+-    private static final Pattern SENT = Pattern.compile(
+-            "^" + ID + " Confirmed\\.\\s*Ksh" + AMT + " sent to (.+?) " + PHONE + TAIL
+-                    + "(?: Transaction cost, Ksh" + AMT + "\\.)?");
++    // groups: 1 id, 2 amount, 3 recipient, 4 account, 5 date, 6 time, 7 balance, 8 cost
++    private static final Pattern OUTGOING_ACCOUNT = Pattern.compile(
++            "^" + ID + CONFIRMED + "Ksh" + AMT + " sent to (.+?) for account (.+?)"
++                    + TAIL + COST);
++
++    // groups: 1 id, 2 amount, 3 recipient, 4 phone, 5 date, 6 time, 7 balance, 8 cost
++    private static final Pattern OUTGOING_PHONE = Pattern.compile(
++            "^" + ID + CONFIRMED + "Ksh" + AMT + " sent to (.+?) " + PHONE
++                    + TAIL + COST);
+ 
++    private static final Pattern FIRST_AMOUNT = Pattern.compile("Ksh" + AMT);
+     private static final Pattern WHITESPACE = Pattern.compile("[\\s\\u00A0]+");
+ 
+     private static final DateTimeFormatter DATE_TIME_FORMAT =
+@@ -51,12 +73,47 @@ public final class PaymentParser {
+     private PaymentParser() {
+     }
+ 
+-    public static Payment parse(String smsSender, String body) {
++    /**
++     * Classifies an SMS.
++     *
++     * @return {@code null} if the sender is not M-Pesa or the body is not a transaction
++     *         confirmation; otherwise an INCOMING, OUTGOING or UNRECOGNISED result.
++     */
++    public static ParsedSms parseMessage(String smsSender, String body) {
+         String text = normalise(smsSender, body);
+         if (text == null) {
+             return null;
+         }
+-        Matcher m = RECEIVED.matcher(text);
++        Matcher start = TRANSACTION_START.matcher(text);
++        if (!start.lookingAt()) {
++            return null;
++        }
++
++        Payment incoming = matchIncoming(text, smsSender);
++        if (incoming != null) {
++            return ParsedSms.incoming(incoming);
++        }
++        SentPayment outgoing = matchOutgoing(text, smsSender);
++        if (outgoing != null) {
++            return ParsedSms.outgoing(outgoing);
++        }
++        return ParsedSms.unrecognised(start.group(1), firstAmount(text), smsSender);
++    }
++
++    /** Convenience: the incoming payment, or null for anything else. */
++    public static Payment parse(String smsSender, String body) {
++        ParsedSms parsed = parseMessage(smsSender, body);
++        return parsed != null && parsed.kind == ParsedSms.Kind.INCOMING ? parsed.incoming : null;
++    }
++
++    /** Convenience: the outgoing payment, or null for anything else. */
++    public static SentPayment parseSent(String smsSender, String body) {
++        ParsedSms parsed = parseMessage(smsSender, body);
++        return parsed != null && parsed.kind == ParsedSms.Kind.OUTGOING ? parsed.outgoing : null;
++    }
++
++    private static Payment matchIncoming(String text, String smsSender) {
++        Matcher m = INCOMING.matcher(text);
+         if (!m.lookingAt()) {
+             return null;
+         }
+@@ -65,35 +122,57 @@ public final class PaymentParser {
+             if (amount.signum() <= 0) {
+                 return null;
+             }
+-            return new Payment(m.group(1), amount, m.group(3), m.group(4),
++            return new Payment(m.group(1), amount, m.group(3).trim(),
++                    PhoneUtils.canonicalMask(m.group(4)),
+                     epochMillis(m.group(5), m.group(6)), money(m.group(7)), smsSender);
+         } catch (DateTimeParseException | NumberFormatException e) {
+             return null;
+         }
+     }
+ 
+-    public static SentPayment parseSent(String smsSender, String body) {
+-        String text = normalise(smsSender, body);
+-        if (text == null) {
+-            return null;
++    private static SentPayment matchOutgoing(String text, String smsSender) {
++        Matcher account = OUTGOING_ACCOUNT.matcher(text);
++        if (account.lookingAt()) {
++            String target = account.group(4).trim();
++            if (PhoneUtils.isKenyanMobile(target)) {
++                target = PhoneUtils.canonicalMask(target);
++            }
++            return buildOutgoing(account, null, target, smsSender);
+         }
+-        Matcher m = SENT.matcher(text);
+-        if (!m.lookingAt()) {
+-            return null;
++        Matcher phone = OUTGOING_PHONE.matcher(text);
++        if (phone.lookingAt()) {
++            return buildOutgoing(phone, PhoneUtils.canonicalMask(phone.group(4)), null, smsSender);
+         }
++        return null;
++    }
++
++    private static SentPayment buildOutgoing(Matcher m, String recipientPhone, String account,
++                                             String smsSender) {
+         try {
+             BigDecimal amount = money(m.group(2));
+             if (amount.signum() <= 0) {
+                 return null;
+             }
+             BigDecimal cost = m.group(8) == null ? null : money(m.group(8));
+-            return new SentPayment(m.group(1), amount, m.group(3), m.group(4),
++            return new SentPayment(m.group(1), amount, m.group(3).trim(), recipientPhone, account,
+                     epochMillis(m.group(5), m.group(6)), money(m.group(7)), cost, smsSender);
+         } catch (DateTimeParseException | NumberFormatException e) {
+             return null;
+         }
+     }
+ 
++    private static BigDecimal firstAmount(String text) {
++        Matcher m = FIRST_AMOUNT.matcher(text);
++        if (!m.find()) {
++            return null;
++        }
++        try {
++            return money(m.group(1));
++        } catch (NumberFormatException e) {
++            return null;
++        }
++    }
++
+     /** Returns the whitespace-normalised body, or null if the sender or body is unacceptable. */
+     private static String normalise(String smsSender, String body) {
+         if (smsSender == null || !EXPECTED_SENDER.equalsIgnoreCase(smsSender.trim())) {
+diff --git a/app/src/main/java/com/lucicorp/payverify/SentPayment.java b/app/src/main/java/com/lucicorp/payverify/SentPayment.java
+deleted file mode 100644
+index 7491051..0000000
+--- a/app/src/main/java/com/lucicorp/payverify/SentPayment.java
++++ /dev/null
+@@ -1,8 +0,0 @@
+-package com.lucicorp.payverify;
+-
+-import java.math.BigDecimal;
+-
+-public record SentPayment(String transactionId, BigDecimal amount, String recipientName,
+-                          String recipientPhone, long epochMillis, BigDecimal balance,
+-                          BigDecimal transactionCost, String smsSender) {
+-}
+diff --git a/app/src/main/java/com/lucicorp/payverify/data/DatabaseHelper.java b/app/src/main/java/com/lucicorp/payverify/data/DatabaseHelper.java
+index ff33dc2..f45ba6b 100644
+--- a/app/src/main/java/com/lucicorp/payverify/data/DatabaseHelper.java
++++ b/app/src/main/java/com/lucicorp/payverify/data/DatabaseHelper.java
+@@ -9,7 +9,7 @@ import android.database.sqlite.SQLiteOpenHelper;
+ public final class DatabaseHelper extends SQLiteOpenHelper {
+ 
+     private static final String DATABASE_NAME = "lucipay.db";
+-    private static final int DATABASE_VERSION = 3;
++    private static final int DATABASE_VERSION = 4;
+ 
+     public DatabaseHelper(Context context) {
+         super(context, DATABASE_NAME, null, DATABASE_VERSION);
+@@ -32,7 +32,10 @@ public final class DatabaseHelper extends SQLiteOpenHelper {
+                 + "verification_reference TEXT,"
+                 + "verification_reason TEXT,"
+                 + "verified_millis INTEGER,"
+-                + "server_payment_id INTEGER"
++                + "server_payment_id INTEGER,"
++                + "direction TEXT NOT NULL DEFAULT 'IN',"
++                + "account TEXT,"
++                + "transaction_cost_text TEXT"
+                 + ")");
+         db.execSQL("CREATE INDEX idx_payments_time ON payments(transaction_time_millis)");
+         createExpectedTable(db);
+@@ -53,6 +56,11 @@ public final class DatabaseHelper extends SQLiteOpenHelper {
+             addColumnIfMissing(
+                     db, "expected_payments", "unsupported", "INTEGER NOT NULL DEFAULT 0");
+         }
++        if (oldVersion < 4) {
++            addColumnIfMissing(db, "payments", "direction", "TEXT NOT NULL DEFAULT 'IN'");
++            addColumnIfMissing(db, "payments", "account", "TEXT");
++            addColumnIfMissing(db, "payments", "transaction_cost_text", "TEXT");
++        }
+     }
+ 
+     private static void createExpectedTable(SQLiteDatabase db) {
+diff --git a/app/src/main/java/com/lucicorp/payverify/data/PaymentEntity.java b/app/src/main/java/com/lucicorp/payverify/data/PaymentEntity.java
+index b2fd0db..70cc069 100644
+--- a/app/src/main/java/com/lucicorp/payverify/data/PaymentEntity.java
++++ b/app/src/main/java/com/lucicorp/payverify/data/PaymentEntity.java
+@@ -10,6 +10,14 @@ public class PaymentEntity {
+     public static final String MATCH_NO_EXPECTED = "NO_EXPECTED";
+     public static final String MATCH_FAILED = "FAILED";
+     public static final String MATCH_UNSUPPORTED = "UNSUPPORTED";
++    /** Outgoing payments are never verified against LuciCorp. */
++    public static final String MATCH_NOT_APPLICABLE = "NOT_APPLICABLE";
++    /** M-Pesa confirmation that no known pattern matched. */
++    public static final String MATCH_UNRECOGNISED = "UNRECOGNISED";
++
++    public static final String DIRECTION_IN = "IN";
++    public static final String DIRECTION_OUT = "OUT";
++    public static final String DIRECTION_UNKNOWN = "UNKNOWN";
+ 
+     public long id;
+     public String transactionId;
+@@ -26,4 +34,9 @@ public class PaymentEntity {
+     public String verificationReason;
+     public long verifiedMillis;
+     public long serverPaymentId;
++    /** IN, OUT or UNKNOWN. For OUT rows payerName/payerPhoneMasked hold the recipient. */
++    public String direction = DIRECTION_IN;
++    /** Outgoing payments to an account (Pay Bill style); empty otherwise. */
++    public String account = "";
++    public String transactionCostText = "";
+ }
+diff --git a/app/src/main/java/com/lucicorp/payverify/data/PaymentRepository.java b/app/src/main/java/com/lucicorp/payverify/data/PaymentRepository.java
+index 9aec634..2a6e1d2 100644
+--- a/app/src/main/java/com/lucicorp/payverify/data/PaymentRepository.java
++++ b/app/src/main/java/com/lucicorp/payverify/data/PaymentRepository.java
+@@ -5,8 +5,10 @@ import android.content.Context;
+ import android.database.Cursor;
+ import android.database.sqlite.SQLiteDatabase;
+ 
++import com.lucicorp.payverify.ParsedSms;
+ import com.lucicorp.payverify.api.ExpectedPayment;
+ import com.lucicorp.payverify.model.Payment;
++import com.lucicorp.payverify.model.SentPayment;
+ import com.lucicorp.payverify.util.Money;
+ import com.lucicorp.payverify.util.PhoneUtils;
+ 
+@@ -48,10 +50,79 @@ public final class PaymentRepository {
+         return INSTANCE;
+     }
+ 
++    /** Stores whatever the parser classified: incoming, outgoing or unrecognised. */
++    public void insert(ParsedSms parsed) {
++        switch (parsed.kind) {
++            case INCOMING:
++                insert(parsed.incoming);
++                break;
++            case OUTGOING:
++                insertOutgoing(parsed.outgoing);
++                break;
++            default:
++                insertUnrecognised(parsed);
++                break;
++        }
++    }
++
++    public void insertOutgoing(SentPayment payment) {
++        executor.execute(() -> {
++            ContentValues values = new ContentValues();
++            values.put("transaction_id", payment.transactionId());
++            values.put("amount_cents", Money.toCents(payment.amount()));
++            values.put("amount_text", payment.amount().toPlainString());
++            // For outgoing rows the "payer" columns hold the recipient.
++            values.put("payer_name", payment.recipientName());
++            values.put("payer_phone_masked", payment.recipientPhone());
++            values.put("account", payment.account());
++            values.put("transaction_time_millis", payment.transactionTimeMillis());
++            values.put("balance_text", payment.balance().toPlainString());
++            values.put("transaction_cost_text",
++                    payment.transactionCost() == null ? "" : payment.transactionCost().toPlainString());
++            values.put("sms_sender", payment.smsSender());
++            values.put("received_millis", System.currentTimeMillis());
++            values.put("direction", PaymentEntity.DIRECTION_OUT);
++            values.put("match_status", PaymentEntity.MATCH_NOT_APPLICABLE);
++            dbHelper.getWritableDatabase().insertWithOnConflict(
++                    "payments", null, values, SQLiteDatabase.CONFLICT_IGNORE);
++        });
++    }
++
++    /** Keeps only the transaction ID and first amount; the SMS text is never stored. */
++    public void insertUnrecognised(ParsedSms parsed) {
++        executor.execute(() -> {
++            long now = System.currentTimeMillis();
++            ContentValues values = new ContentValues();
++            values.put("transaction_id", parsed.transactionId);
++            values.put("amount_cents", parsed.amount == null ? 0L : Money.toCents(parsed.amount));
++            values.put("amount_text", parsed.amount == null ? "" : parsed.amount.toPlainString());
++            values.put("payer_name", "");
++            values.put("payer_phone_masked", "");
++            values.put("transaction_time_millis", now);
++            values.put("balance_text", "");
++            values.put("sms_sender", parsed.smsSender);
++            values.put("received_millis", now);
++            values.put("direction", PaymentEntity.DIRECTION_UNKNOWN);
++            values.put("match_status", PaymentEntity.MATCH_UNRECOGNISED);
++            dbHelper.getWritableDatabase().insertWithOnConflict(
++                    "payments", null, values, SQLiteDatabase.CONFLICT_IGNORE);
++        });
++    }
++
++    public synchronized int countUnrecognised() {
++        SQLiteDatabase db = dbHelper.getReadableDatabase();
++        try (Cursor cursor = db.rawQuery(
++                "SELECT COUNT(*) FROM payments WHERE direction = ?",
++                new String[]{PaymentEntity.DIRECTION_UNKNOWN})) {
++            return cursor.moveToFirst() ? cursor.getInt(0) : 0;
++        }
++    }
++
+     public void insert(Payment payment) {
+         executor.execute(() -> {
+             SQLiteDatabase db = dbHelper.getWritableDatabase();
+             ContentValues values = new ContentValues();
++            values.put("direction", PaymentEntity.DIRECTION_IN);
+             values.put("transaction_id", payment.transactionId);
+             values.put("amount_cents", Money.toCents(payment.amount));
+             values.put("amount_text", payment.amount == null ? "" : payment.amount.toPlainString());
+@@ -86,9 +157,10 @@ public final class PaymentRepository {
+         SQLiteDatabase db = dbHelper.getReadableDatabase();
+         List<PaymentEntity> rows = new ArrayList<>();
+         try (Cursor cursor = db.rawQuery(
+-                "SELECT * FROM payments WHERE match_status NOT IN (?, ?) "
++                "SELECT * FROM payments WHERE direction = ? AND match_status NOT IN (?, ?) "
+                         + "ORDER BY received_millis ASC",
+-                new String[]{PaymentEntity.MATCH_MATCHED, PaymentEntity.MATCH_UNSUPPORTED})) {
++                new String[]{PaymentEntity.DIRECTION_IN, PaymentEntity.MATCH_MATCHED,
++                        PaymentEntity.MATCH_UNSUPPORTED})) {
+             while (cursor.moveToNext()) {
+                 rows.add(map(cursor));
+             }
+@@ -172,8 +244,9 @@ public final class PaymentRepository {
+         ContentValues values = new ContentValues();
+         values.put("match_status", PaymentEntity.MATCH_FAILED);
+         values.put("verification_reason", reason == null ? "Sync failed" : reason);
+-        db.update("payments", values, "match_status NOT IN (?, ?)",
+-                new String[]{PaymentEntity.MATCH_MATCHED, PaymentEntity.MATCH_UNSUPPORTED});
++        db.update("payments", values, "direction = ? AND match_status NOT IN (?, ?)",
++                new String[]{PaymentEntity.DIRECTION_IN, PaymentEntity.MATCH_MATCHED,
++                        PaymentEntity.MATCH_UNSUPPORTED});
+     }
+ 
+     public synchronized void markExpectedUnsupported(int remoteId) {
+@@ -216,6 +289,9 @@ public final class PaymentRepository {
+         entity.verificationReason = value(cursor, "verification_reason", "");
+         entity.verifiedMillis = cursor.getLong(cursor.getColumnIndexOrThrow("verified_millis"));
+         entity.serverPaymentId = cursor.getLong(cursor.getColumnIndexOrThrow("server_payment_id"));
++        entity.direction = value(cursor, "direction", PaymentEntity.DIRECTION_IN);
++        entity.account = value(cursor, "account", "");
++        entity.transactionCostText = value(cursor, "transaction_cost_text", "");
+         return entity;
+     }
+ 
+diff --git a/app/src/main/java/com/lucicorp/payverify/model/SentPayment.java b/app/src/main/java/com/lucicorp/payverify/model/SentPayment.java
+new file mode 100644
+index 0000000..ac5e537
+--- /dev/null
++++ b/app/src/main/java/com/lucicorp/payverify/model/SentPayment.java
+@@ -0,0 +1,19 @@
++package com.lucicorp.payverify.model;
++
++import java.math.BigDecimal;
++
++/**
++ * An outgoing M-Pesa payment parsed from an SMS. Exactly one of
++ * {@code recipientPhone} and {@code account} is set. Phone numbers are stored in
++ * the canonical mask form; raw SMS text is not kept.
++ */
++public record SentPayment(String transactionId,
++                          BigDecimal amount,
++                          String recipientName,
++                          String recipientPhone,
++                          String account,
++                          long transactionTimeMillis,
++                          BigDecimal balance,
++                          BigDecimal transactionCost,
++                          String smsSender) {
++}
+diff --git a/app/src/main/java/com/lucicorp/payverify/receiver/SmsReceiver.java b/app/src/main/java/com/lucicorp/payverify/receiver/SmsReceiver.java
+index 07e500b..2945126 100644
+--- a/app/src/main/java/com/lucicorp/payverify/receiver/SmsReceiver.java
++++ b/app/src/main/java/com/lucicorp/payverify/receiver/SmsReceiver.java
+@@ -8,11 +8,16 @@ import android.telephony.SmsMessage;
+ 
+ import androidx.localbroadcastmanager.content.LocalBroadcastManager;
+ 
+-import com.lucicorp.payverify.data.PaymentRepository;
+-import com.lucicorp.payverify.model.Payment;
++import com.lucicorp.payverify.ParsedSms;
+ import com.lucicorp.payverify.PaymentParser;
++import com.lucicorp.payverify.data.PaymentRepository;
+ import com.lucicorp.payverify.sync.SyncManager;
+ import com.lucicorp.payverify.ui.MainActivity;
++import com.lucicorp.payverify.util.SmsParts;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
+ 
+ public class SmsReceiver extends BroadcastReceiver {
+ 
+@@ -36,24 +41,39 @@ public class SmsReceiver extends BroadcastReceiver {
+         }
+ 
+         String format = extras.getString("format");
+-        boolean inserted = false;
+-
++        List<String> senders = new ArrayList<>();
++        List<String> bodies = new ArrayList<>();
+         for (Object pdu : pdus) {
+             SmsMessage message = SmsMessage.createFromPdu((byte[]) pdu, format);
+             if (message == null) {
+                 continue;
+             }
+-            Payment payment = PaymentParser.parse(message.getOriginatingAddress(),
+-                    message.getMessageBody());
+-            if (payment != null) {
+-                PaymentRepository.get(context).insert(payment);
+-                inserted = true;
++            senders.add(message.getOriginatingAddress());
++            bodies.add(message.getMessageBody());
++        }
++
++        // A long SMS arrives as several PDUs; parse the reassembled body so the
++        // balance clause is not cut off at a segment boundary.
++        boolean inserted = false;
++        boolean incomingInserted = false;
++        for (Map.Entry<String, String> sms : SmsParts.groupBySender(senders, bodies).entrySet()) {
++            ParsedSms parsed = PaymentParser.parseMessage(sms.getKey(), sms.getValue());
++            if (parsed == null) {
++                continue;
++            }
++            PaymentRepository.get(context).insert(parsed);
++            inserted = true;
++            if (parsed.kind == ParsedSms.Kind.INCOMING) {
++                incomingInserted = true;
+             }
+         }
+ 
+         if (inserted) {
+             LocalBroadcastManager.getInstance(context)
+                     .sendBroadcast(new Intent(MainActivity.ACTION_PAYMENT_RECEIVED));
++        }
++        if (incomingInserted) {
++            // Only incoming payments are verified; outgoing and unrecognised rows are not.
+             SyncManager.get(context).triggerAfterDelay(1500L);
+         }
+     }
+diff --git a/app/src/main/java/com/lucicorp/payverify/sync/SyncManager.java b/app/src/main/java/com/lucicorp/payverify/sync/SyncManager.java
+index 80f4498..4018848 100644
+--- a/app/src/main/java/com/lucicorp/payverify/sync/SyncManager.java
++++ b/app/src/main/java/com/lucicorp/payverify/sync/SyncManager.java
+@@ -16,6 +16,7 @@ import com.lucicorp.payverify.data.ExpectedPaymentEntity;
+ import com.lucicorp.payverify.data.PaymentEntity;
+ import com.lucicorp.payverify.data.PaymentRepository;
+ import com.lucicorp.payverify.util.Money;
++import com.lucicorp.payverify.util.PhoneUtils;
+ 
+ import java.util.List;
+ import java.util.Locale;
+@@ -172,7 +173,9 @@ public final class SyncManager {
+                     VerificationResult result = api.verify(
+                             payment.transactionId,
+                             amount,
+-                            payment.payerPhoneMasked,
++                            // LuciCorp compares masked phones as strings, so always
++                            // send the canonical form (e.g. 0788***805).
++                            PhoneUtils.canonicalMask(payment.payerPhoneMasked),
+                             candidate.reference);
+                     if (result.matched) {
+                         repository.updateVerification(
+@@ -221,8 +224,10 @@ public final class SyncManager {
+         }
+ 
+         String summary = String.format(Locale.getDefault(),
+-                "%d expected, %d checked, %d matched, %d mismatch, %d unsupported",
+-                expected.size(), checked, matched, mismatched, unsupported);
++                "%d expected, %d checked, %d matched, %d mismatch, %d unsupported, "
++                        + "%d unrecognised",
++                expected.size(), checked, matched, mismatched, unsupported,
++                repository.countUnrecognised());
+         return app.getString(R.string.sync_success, summary);
+     }
+ 
+diff --git a/app/src/main/java/com/lucicorp/payverify/ui/PaymentAdapter.java b/app/src/main/java/com/lucicorp/payverify/ui/PaymentAdapter.java
+index 30d5c5b..df24f23 100644
+--- a/app/src/main/java/com/lucicorp/payverify/ui/PaymentAdapter.java
++++ b/app/src/main/java/com/lucicorp/payverify/ui/PaymentAdapter.java
+@@ -40,18 +40,46 @@ public class PaymentAdapter extends RecyclerView.Adapter<PaymentAdapter.ViewHold
+     @Override
+     public void onBindViewHolder(@NonNull ViewHolder holder, int position) {
+         PaymentEntity payment = items.get(position);
++        android.content.Context context = holder.itemView.getContext();
++        boolean outgoing = PaymentEntity.DIRECTION_OUT.equals(payment.direction);
++        boolean unrecognised = PaymentEntity.DIRECTION_UNKNOWN.equals(payment.direction);
+         holder.transactionId.setText(payment.transactionId);
+-        holder.amount.setText(payment.amountText);
+ 
+-        StringBuilder payer = new StringBuilder();
+-        if (payment.payerName != null && !payment.payerName.isEmpty()) {
+-            payer.append(payment.payerName);
++        // Holders are recycled, so the amount colour is set on every bind.
++        String amountText = payment.amountText == null ? "" : payment.amountText;
++        if (unrecognised) {
++            holder.amount.setText(amountText.isEmpty()
++                    ? context.getString(R.string.amount_unknown) : amountText);
++            holder.amount.setTextColor(ContextCompat.getColor(context, R.color.text_secondary));
++        } else if (outgoing) {
++            holder.amount.setText("-" + amountText);
++            holder.amount.setTextColor(ContextCompat.getColor(context, R.color.text_primary));
++        } else {
++            holder.amount.setText(amountText);
++            holder.amount.setTextColor(ContextCompat.getColor(context, R.color.accent));
+         }
+-        if (payment.payerPhoneMasked != null && !payment.payerPhoneMasked.isEmpty()) {
+-            if (payer.length() > 0) {
+-                payer.append("  ");
++
++        StringBuilder payer = new StringBuilder();
++        if (unrecognised) {
++            payer.append(context.getString(R.string.payer_unrecognised));
++        } else {
++            if (payment.payerName != null && !payment.payerName.isEmpty()) {
++                payer.append(outgoing
++                        ? context.getString(R.string.recipient_to, payment.payerName)
++                        : payment.payerName);
++            }
++            if (payment.payerPhoneMasked != null && !payment.payerPhoneMasked.isEmpty()) {
++                if (payer.length() > 0) {
++                    payer.append("  ");
++                }
++                payer.append(payment.payerPhoneMasked);
++            }
++            if (outgoing && payment.account != null && !payment.account.isEmpty()) {
++                if (payer.length() > 0) {
++                    payer.append("  ");
++                }
++                payer.append(context.getString(R.string.account_label, payment.account));
+             }
+-            payer.append(payment.payerPhoneMasked);
+         }
+         holder.payer.setText(payer.toString());
+ 
+@@ -65,7 +93,18 @@ public class PaymentAdapter extends RecyclerView.Adapter<PaymentAdapter.ViewHold
+         int colorRes;
+         String label;
+         String status = payment.matchStatus;
+-        if (PaymentEntity.MATCH_MATCHED.equals(status)) {
++        if (PaymentEntity.DIRECTION_OUT.equals(payment.direction)) {
++            boolean hasFee = payment.transactionCostText != null
++                    && !payment.transactionCostText.isEmpty();
++            label = hasFee
++                    ? holder.itemView.getContext().getString(
++                            R.string.match_outgoing_fee, payment.transactionCostText)
++                    : holder.itemView.getContext().getString(R.string.match_outgoing);
++            colorRes = R.color.text_secondary;
++        } else if (PaymentEntity.DIRECTION_UNKNOWN.equals(payment.direction)) {
++            label = holder.itemView.getContext().getString(R.string.match_unrecognised);
++            colorRes = R.color.text_secondary;
++        } else if (PaymentEntity.MATCH_MATCHED.equals(status)) {
+             label = holder.itemView.getContext().getString(R.string.match_matched)
+                     + (payment.verificationReference == null || payment.verificationReference.isEmpty()
+                     ? "" : " · " + payment.verificationReference);
+diff --git a/app/src/main/java/com/lucicorp/payverify/util/PhoneUtils.java b/app/src/main/java/com/lucicorp/payverify/util/PhoneUtils.java
+index bdcaebe..c4e5b91 100644
+--- a/app/src/main/java/com/lucicorp/payverify/util/PhoneUtils.java
++++ b/app/src/main/java/com/lucicorp/payverify/util/PhoneUtils.java
+@@ -1,7 +1,20 @@
+ package com.lucicorp.payverify.util;
+ 
+-/** Normalises the masked phone format used by M-Pesa and LuciCorp. */
++import java.util.regex.Pattern;
++
++/**
++ * Normalises the phone formats used by M-Pesa, Airtel and LuciCorp.
++ *
++ * <p>The canonical form is the M-Pesa mask {@code 0788***805}: four leading digits,
++ * {@code ***}, three trailing digits. LuciCorp compares masked phones as plain
++ * strings, so the cashier must enter this form at the till and the app must send it.
++ */
+ public final class PhoneUtils {
++
++    private static final Pattern MASKED = Pattern.compile("\\d{4}\\*{3}\\d{3}");
++    private static final Pattern DIGITS = Pattern.compile("\\d+");
++    private static final Pattern LOCAL_MOBILE = Pattern.compile("0[17]\\d{8}");
++
+     private PhoneUtils() {
+     }
+ 
+@@ -14,7 +27,56 @@ public final class PhoneUtils {
+                 .replace('x', '*');
+     }
+ 
++    /**
++     * Converts any supported phone form to the canonical mask.
++     * <ul>
++     *   <li>{@code 0799***215} (already masked) is returned unchanged</li>
++     *   <li>{@code 0788348805}, {@code 788348805}, {@code 254788348805} and
++     *       {@code +254788348805} become {@code 0788***805}</li>
++     * </ul>
++     * Any other value is returned normalised but otherwise unchanged.
++     */
++    public static String canonicalMask(String value) {
++        String compact = stripPlus(normalizeMasked(value));
++        if (MASKED.matcher(compact).matches()) {
++            return compact;
++        }
++        String local = toLocalMobile(compact);
++        if (local == null) {
++            return compact;
++        }
++        return local.substring(0, 4) + "***" + local.substring(7);
++    }
++
++    /** True if the value is a full Kenyan mobile number (not already masked). */
++    public static boolean isKenyanMobile(String value) {
++        return toLocalMobile(stripPlus(normalizeMasked(value))) != null;
++    }
++
+     public static boolean sameMasked(String left, String right) {
+-        return normalizeMasked(left).equals(normalizeMasked(right));
++        String a = canonicalMask(left);
++        String b = canonicalMask(right);
++        return !a.isEmpty() && a.equals(b);
++    }
++
++    private static String stripPlus(String value) {
++        return value.startsWith("+") ? value.substring(1) : value;
++    }
++
++    private static String toLocalMobile(String digits) {
++        if (!DIGITS.matcher(digits).matches()) {
++            return null;
++        }
++        String local;
++        if (digits.length() == 12 && digits.startsWith("254")) {
++            local = "0" + digits.substring(3);
++        } else if (digits.length() == 10) {
++            local = digits;
++        } else if (digits.length() == 9) {
++            local = "0" + digits;
++        } else {
++            return null;
++        }
++        return LOCAL_MOBILE.matcher(local).matches() ? local : null;
+     }
+ }
+diff --git a/app/src/main/java/com/lucicorp/payverify/util/SmsParts.java b/app/src/main/java/com/lucicorp/payverify/util/SmsParts.java
+new file mode 100644
+index 0000000..a52abdb
+--- /dev/null
++++ b/app/src/main/java/com/lucicorp/payverify/util/SmsParts.java
+@@ -0,0 +1,35 @@
++package com.lucicorp.payverify.util;
++
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Reassembles multipart SMS: concatenates PDU bodies that share a sender, in order. */
++public final class SmsParts {
++
++    private SmsParts() {
++    }
++
++    /**
++     * @param senders originating address of each PDU (null allowed)
++     * @param bodies  body of each PDU, same order and size as {@code senders}
++     * @return sender mapped to the concatenated body, in first-seen sender order
++     */
++    public static Map<String, String> groupBySender(List<String> senders, List<String> bodies) {
++        Map<String, StringBuilder> grouped = new LinkedHashMap<>();
++        int count = Math.min(senders.size(), bodies.size());
++        for (int i = 0; i < count; i++) {
++            String body = bodies.get(i);
++            if (body == null) {
++                continue;
++            }
++            String sender = senders.get(i) == null ? "" : senders.get(i);
++            grouped.computeIfAbsent(sender, key -> new StringBuilder()).append(body);
++        }
++        Map<String, String> result = new LinkedHashMap<>();
++        for (Map.Entry<String, StringBuilder> entry : grouped.entrySet()) {
++            result.put(entry.getKey(), entry.getValue().toString());
++        }
++        return result;
++    }
++}
+diff --git a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+index 9fd83cc..7d79bc7 100644
+--- a/app/src/main/res/values/strings.xml
++++ b/app/src/main/res/values/strings.xml
+@@ -39,4 +39,11 @@
+     <string name="match_no_expected">No expected payment</string>
+     <string name="match_failed">Sync failed</string>
+     <string name="match_unsupported">Unsupported method</string>
++    <string name="match_outgoing">Outgoing</string>
++    <string name="match_outgoing_fee">Outgoing · fee %1$s</string>
++    <string name="match_unrecognised">Unrecognised</string>
++    <string name="payer_unrecognised">Unrecognised M-Pesa message</string>
++    <string name="recipient_to">To: %1$s</string>
++    <string name="account_label">Acct %1$s</string>
++    <string name="amount_unknown">—</string>
+ </resources>
+diff --git a/app/src/test/java/com/lucicorp/payverify/PaymentParserTest.java b/app/src/test/java/com/lucicorp/payverify/PaymentParserTest.java
+index 674d40c..fba3499 100644
+--- a/app/src/test/java/com/lucicorp/payverify/PaymentParserTest.java
++++ b/app/src/test/java/com/lucicorp/payverify/PaymentParserTest.java
+@@ -1,42 +1,77 @@
+ package com.lucicorp.payverify;
+ 
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertNotNull;
++import static org.junit.Assert.assertNull;
++import static org.junit.Assert.assertSame;
++
+ import com.lucicorp.payverify.model.Payment;
++import com.lucicorp.payverify.model.SentPayment;
+ 
+ import org.junit.Test;
+ 
+ import java.math.BigDecimal;
+-
+-import static org.junit.Assert.assertEquals;
+-import static org.junit.Assert.assertNotNull;
+-import static org.junit.Assert.assertNull;
++import java.time.ZoneId;
++import java.time.ZonedDateTime;
++import java.util.TimeZone;
+ 
+ public class PaymentParserTest {
+ 
+-    private static final String SAMPLE_1 =
++    private static final String SENDER = "MPESA";
++
++    // Incoming, masked phone, no space after "Confirmed.", double spaces, promo tail.
++    private static final String IN_MASKED_1 =
+             "UKL8F4ML9O Confirmed.You have received Ksh1,500.00 from JANE  IRUNGU 0799***215 "
+                     + "on 21/11/26 at 5:39 PM  New M-PESA balance is Ksh1,528.52. "
+                     + "Invest & earn daily interest with ZIIDI on https://saf.cx/cF6ir";
+ 
+-    private static final String SAMPLE_2 =
++    private static final String IN_MASKED_2 =
+             "UKMAY2UXRM Confirmed.You have received Ksh60.00 from JEFFERSON  ISHERIA 0707***111 "
+                     + "on 22/11/26 at 2:31 PM  New M-PESA balance is Ksh301.52. "
+                     + "Invest & earn daily interest with ZIIDI on https://saf.cx/cF6ir";
+ 
++    // Incoming from Airtel: space after "Confirmed.", unmasked 9-digit phone.
++    private static final String IN_AIRTEL =
++            "ULC7N5QEWX Confirmed. You have received Ksh10.00 from AIRTEL MONEY - JOHN DOE "
++                    + "788000111 on 12/12/26 at 2:34 AM New M-PESA balance is Ksh433.52.  "
++                    + "Buy goods with M-PESA.";
++
++    // Outgoing to a phone: period after the time, cost and daily-limit text.
++    private static final String OUT_PHONE =
++            "ULB7N5PUM7 Confirmed. Ksh40.00 sent to Anne Andy 0748000222 on 11/12/26 at 9:05 PM. "
++                    + "New M-PESA balance is Ksh433.52. Transaction cost, Ksh0.00.  "
++                    + "Amount you can transact within the day is 499,325.00. "
++                    + "See all your balances now https://saf.cx/iqIzU";
++
++    // Outgoing to an account: lowercase "confirmed", 12-digit account.
++    private static final String OUT_ACCOUNT =
++            "ULC7N5QGEM confirmed. Ksh50.00 sent to AIRTEL MONEY  for account 254788000111 "
++                    + "on 12/12/26 at 3:25 AM New M-PESA balance is Ksh383.52. "
++                    + "Transaction cost, Ksh0.00.";
++
++    private static long eat(int y, int mo, int d, int h, int mi) {
++        return ZonedDateTime.of(y, mo, d, h, mi, 0, 0, ZoneId.of("Africa/Nairobi"))
++                .toInstant().toEpochMilli();
++    }
++
++    // ---- incoming
++
+     @Test
+-    public void parsesFirstSample() {
+-        Payment payment = PaymentParser.parse("MPESA", SAMPLE_1);
++    public void parsesMaskedIncomingFirstSample() {
++        Payment payment = PaymentParser.parse(SENDER, IN_MASKED_1);
+         assertNotNull(payment);
+         assertEquals("UKL8F4ML9O", payment.transactionId);
+         assertEquals(new BigDecimal("1500.00"), payment.amount);
+         assertEquals("JANE IRUNGU", payment.payerName);
+         assertEquals("0799***215", payment.payerPhoneMasked);
+         assertEquals(new BigDecimal("1528.52"), payment.balance);
++        assertEquals(eat(2026, 11, 21, 17, 39), payment.transactionTimeMillis);
+         assertEquals("MPESA", payment.smsSender);
+     }
+ 
+     @Test
+-    public void parsesSecondSample() {
+-        Payment payment = PaymentParser.parse("MPESA", SAMPLE_2);
++    public void parsesMaskedIncomingSecondSample() {
++        Payment payment = PaymentParser.parse(SENDER, IN_MASKED_2);
+         assertNotNull(payment);
+         assertEquals("UKMAY2UXRM", payment.transactionId);
+         assertEquals(new BigDecimal("60.00"), payment.amount);
+@@ -45,13 +80,181 @@ public class PaymentParserTest {
+         assertEquals(new BigDecimal("301.52"), payment.balance);
+     }
+ 
++    @Test
++    public void incomingAirtelPhoneIsConvertedToCanonicalMask() {
++        Payment payment = PaymentParser.parse(SENDER, IN_AIRTEL);
++        assertNotNull(payment);
++        assertEquals("ULC7N5QEWX", payment.transactionId);
++        assertEquals(new BigDecimal("10.00"), payment.amount);
++        assertEquals("AIRTEL MONEY - JOHN DOE", payment.payerName);
++        assertEquals("0788***111", payment.payerPhoneMasked);
++        assertEquals(new BigDecimal("433.52"), payment.balance);
++        assertEquals(eat(2026, 12, 12, 2, 34), payment.transactionTimeMillis);
++    }
++
++    // ---- outgoing
++
++    @Test
++    public void parsesOutgoingToPhone() {
++        SentPayment sent = PaymentParser.parseSent(SENDER, OUT_PHONE);
++        assertNotNull(sent);
++        assertEquals("ULB7N5PUM7", sent.transactionId());
++        assertEquals(new BigDecimal("40.00"), sent.amount());
++        assertEquals("Anne Andy", sent.recipientName());
++        assertEquals("0748***222", sent.recipientPhone());
++        assertNull(sent.account());
++        assertEquals(new BigDecimal("433.52"), sent.balance());
++        assertEquals(new BigDecimal("0.00"), sent.transactionCost());
++        assertEquals(eat(2026, 12, 11, 21, 5), sent.transactionTimeMillis());
++    }
++
++    @Test
++    public void parsesOutgoingToAccountWithLowercaseConfirmed() {
++        SentPayment sent = PaymentParser.parseSent(SENDER, OUT_ACCOUNT);
++        assertNotNull(sent);
++        assertEquals("ULC7N5QGEM", sent.transactionId());
++        assertEquals(new BigDecimal("50.00"), sent.amount());
++        assertEquals("AIRTEL MONEY", sent.recipientName());
++        assertNull(sent.recipientPhone());
++        // A phone-shaped account is masked before storage.
++        assertEquals("0788***111", sent.account());
++        assertEquals(new BigDecimal("383.52"), sent.balance());
++        assertEquals(new BigDecimal("0.00"), sent.transactionCost());
++        assertEquals(eat(2026, 12, 12, 3, 25), sent.transactionTimeMillis());
++    }
++
++    @Test
++    public void accountMessageIsNeverMistakenForPhoneTransfer() {
++        // Regression: with a capital C the lazy name group could swallow
++        // "AIRTEL MONEY for account" and read the 12-digit account as a phone.
++        String capital = OUT_ACCOUNT.replace("confirmed.", "Confirmed.");
++        SentPayment sent = PaymentParser.parseSent(SENDER, capital);
++        assertNotNull(sent);
++        assertEquals("AIRTEL MONEY", sent.recipientName());
++        assertNull(sent.recipientPhone());
++        assertEquals("0788***111", sent.account());
++    }
++
++    @Test
++    public void nonPhoneAccountIsKeptAsGiven() {
++        String payBill = "ULC7N5QGEM Confirmed. Ksh100.00 sent to KPLC PREPAID for account "
++                + "ACC 12345 on 12/12/26 at 3:25 AM New M-PESA balance is Ksh283.52. "
++                + "Transaction cost, Ksh5.00.";
++        SentPayment sent = PaymentParser.parseSent(SENDER, payBill);
++        assertNotNull(sent);
++        assertEquals("KPLC PREPAID", sent.recipientName());
++        assertEquals("ACC 12345", sent.account());
++        assertEquals(new BigDecimal("5.00"), sent.transactionCost());
++    }
++
++    @Test
++    public void outgoingMessageWithoutTransactionCostParses() {
++        String noCost = OUT_PHONE.replace(" Transaction cost, Ksh0.00.", "");
++        SentPayment sent = PaymentParser.parseSent(SENDER, noCost);
++        assertNotNull(sent);
++        assertNull(sent.transactionCost());
++    }
++
++    // ---- classification
++
++    @Test
++    public void classifiesEachDirection() {
++        assertEquals(ParsedSms.Kind.INCOMING, PaymentParser.parseMessage(SENDER, IN_AIRTEL).kind);
++        assertEquals(ParsedSms.Kind.OUTGOING, PaymentParser.parseMessage(SENDER, OUT_PHONE).kind);
++        assertEquals(ParsedSms.Kind.OUTGOING, PaymentParser.parseMessage(SENDER, OUT_ACCOUNT).kind);
++    }
++
++    @Test
++    public void convenienceMethodsDoNotCrossMatch() {
++        assertNull(PaymentParser.parse(SENDER, OUT_PHONE));
++        assertNull(PaymentParser.parse(SENDER, OUT_ACCOUNT));
++        assertNull(PaymentParser.parseSent(SENDER, IN_AIRTEL));
++        assertNull(PaymentParser.parseSent(SENDER, IN_MASKED_1));
++    }
++
++    @Test
++    public void unknownTransactionFormatIsTaggedUnrecognised() {
++        String reversal = "UKL8F4ML9O Confirmed. Reversal of transaction QWE123RTY4 has been "
++                + "completed. Ksh250.00 returned. New M-PESA balance is Ksh900.00.";
++        ParsedSms parsed = PaymentParser.parseMessage(SENDER, reversal);
++        assertNotNull(parsed);
++        assertEquals(ParsedSms.Kind.UNRECOGNISED, parsed.kind);
++        assertEquals("UKL8F4ML9O", parsed.transactionId);
++        assertEquals(new BigDecimal("250.00"), parsed.amount);
++        assertNull(parsed.incoming);
++        assertNull(parsed.outgoing);
++    }
++
++    @Test
++    public void paidToTillIsUnrecognisedUntilSupported() {
++        String till = "ULC7N5QGEM Confirmed. Ksh70.00 paid to SOME SHOP. on 12/12/26 at 3:25 AM."
++                + " New M-PESA balance is Ksh313.52. Transaction cost, Ksh0.00.";
++        ParsedSms parsed = PaymentParser.parseMessage(SENDER, till);
++        assertNotNull(parsed);
++        assertEquals(ParsedSms.Kind.UNRECOGNISED, parsed.kind);
++        assertEquals(new BigDecimal("70.00"), parsed.amount);
++    }
++
++    @Test
++    public void impossibleDateIsUnrecognisedNotSilentlyCorrected() {
++        ParsedSms parsed = PaymentParser.parseMessage(
++                SENDER, IN_MASKED_1.replace("21/11/26", "31/02/26"));
++        assertNotNull(parsed);
++        assertEquals(ParsedSms.Kind.UNRECOGNISED, parsed.kind);
++    }
++
++    @Test
++    public void zeroAmountIsUnrecognised() {
++        ParsedSms parsed = PaymentParser.parseMessage(
++                SENDER, IN_MASKED_1.replace("Ksh1,500.00", "Ksh0.00"));
++        assertNotNull(parsed);
++        assertEquals(ParsedSms.Kind.UNRECOGNISED, parsed.kind);
++    }
++
++    // ---- ignored input
++
+     @Test
+     public void ignoresUnrelatedSms() {
+-        assertNull(PaymentParser.parse("SAFARICOM", "Your data bundle has been activated."));
++        assertNull(PaymentParser.parseMessage("SAFARICOM", "Your data bundle has been activated."));
++        assertNull(PaymentParser.parseMessage(SENDER, "Your M-PESA balance is Ksh100.00."));
++    }
++
++    @Test
++    public void ignoresBodyWithoutTransactionId() {
++        assertNull(PaymentParser.parse(SENDER, "Confirmed. You have received some money."));
++    }
++
++    @Test
++    public void ignoresUntrustedSenderEvenWithValidBody() {
++        assertNull(PaymentParser.parseMessage("+254700000000", IN_MASKED_1));
++        assertNull(PaymentParser.parseMessage(null, IN_MASKED_1));
++    }
++
++    @Test
++    public void ignoresNullBlankAndOversizedBodies() {
++        assertNull(PaymentParser.parseMessage(SENDER, null));
++        assertNull(PaymentParser.parseMessage(SENDER, "   "));
++        assertNull(PaymentParser.parseMessage(SENDER, IN_MASKED_1 + "x".repeat(1000)));
++    }
++
++    @Test
++    public void timestampDoesNotDependOnJvmDefaultZone() {
++        TimeZone original = TimeZone.getDefault();
++        try {
++            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
++            Payment payment = PaymentParser.parse(SENDER, IN_MASKED_1);
++            assertNotNull(payment);
++            assertEquals(eat(2026, 11, 21, 17, 39), payment.transactionTimeMillis);
++        } finally {
++            TimeZone.setDefault(original);
++        }
+     }
+ 
+     @Test
+-    public void ignoresMalformedBody() {
+-        assertNull(PaymentParser.parse("MPESA", "Confirmed. You have received some money."));
++    public void incomingResultExposesSamePaymentInstance() {
++        ParsedSms parsed = PaymentParser.parseMessage(SENDER, IN_AIRTEL);
++        assertNotNull(parsed);
++        assertSame(parsed.incoming, parsed.incoming);
++        assertEquals(parsed.transactionId, parsed.incoming.transactionId);
+     }
+ }
+diff --git a/app/src/test/java/com/lucicorp/payverify/PhoneUtilsTest.java b/app/src/test/java/com/lucicorp/payverify/PhoneUtilsTest.java
+new file mode 100644
+index 0000000..c4a69e8
+--- /dev/null
++++ b/app/src/test/java/com/lucicorp/payverify/PhoneUtilsTest.java
+@@ -0,0 +1,61 @@
++package com.lucicorp.payverify;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertFalse;
++import static org.junit.Assert.assertTrue;
++
++import com.lucicorp.payverify.util.PhoneUtils;
++
++import org.junit.Test;
++
++public class PhoneUtilsTest {
++
++    @Test
++    public void maskedValueIsUnchanged() {
++        assertEquals("0799***215", PhoneUtils.canonicalMask("0799***215"));
++    }
++
++    @Test
++    public void lowercaseAndUppercaseXMasksNormaliseToStars() {
++        assertEquals("0799***215", PhoneUtils.canonicalMask("0799xxx215"));
++        assertEquals("0799***215", PhoneUtils.canonicalMask("0799 XXX 215"));
++    }
++
++    @Test
++    public void everyFullNumberFormMapsToTheSameMask() {
++        assertEquals("0788***805", PhoneUtils.canonicalMask("788348805"));
++        assertEquals("0788***805", PhoneUtils.canonicalMask("0788348805"));
++        assertEquals("0788***805", PhoneUtils.canonicalMask("254788348805"));
++        assertEquals("0788***805", PhoneUtils.canonicalMask("+254788348805"));
++        assertEquals("0111***222", PhoneUtils.canonicalMask("111000222"));
++    }
++
++    @Test
++    public void unrecognisedValuesAreReturnedNormalisedButUnchanged() {
++        assertEquals("ACC12345", PhoneUtils.canonicalMask("ACC 12345"));
++        assertEquals("12345", PhoneUtils.canonicalMask("12345"));
++        assertEquals("", PhoneUtils.canonicalMask(null));
++    }
++
++    @Test
++    public void detectsFullKenyanMobileNumbersOnly() {
++        assertTrue(PhoneUtils.isKenyanMobile("254788348805"));
++        assertTrue(PhoneUtils.isKenyanMobile("0748774643"));
++        assertFalse(PhoneUtils.isKenyanMobile("0799***215"));
++        assertFalse(PhoneUtils.isKenyanMobile("ACC 12345"));
++        assertFalse(PhoneUtils.isKenyanMobile("254288348805"));
++    }
++
++    @Test
++    public void sameMaskedComparesCanonicalForms() {
++        assertTrue(PhoneUtils.sameMasked("0788***805", "788348805"));
++        assertTrue(PhoneUtils.sameMasked("0788XXX805", "0788***805"));
++        assertFalse(PhoneUtils.sameMasked("0788***805", "0788***806"));
++    }
++
++    @Test
++    public void emptyValuesNeverMatch() {
++        assertFalse(PhoneUtils.sameMasked("", ""));
++        assertFalse(PhoneUtils.sameMasked(null, null));
++    }
++}
+diff --git a/app/src/test/java/com/lucicorp/payverify/SmsPartsTest.java b/app/src/test/java/com/lucicorp/payverify/SmsPartsTest.java
+new file mode 100644
+index 0000000..6165ad5
+--- /dev/null
++++ b/app/src/test/java/com/lucicorp/payverify/SmsPartsTest.java
+@@ -0,0 +1,46 @@
++package com.lucicorp.payverify;
++
++import static org.junit.Assert.assertEquals;
++import static org.junit.Assert.assertTrue;
++
++import com.lucicorp.payverify.util.SmsParts;
++
++import org.junit.Test;
++
++import java.util.Arrays;
++import java.util.Collections;
++import java.util.Map;
++
++public class SmsPartsTest {
++
++    @Test
++    public void concatenatesSegmentsFromTheSameSenderInOrder() {
++        Map<String, String> grouped = SmsParts.groupBySender(
++                Arrays.asList("MPESA", "MPESA"), Arrays.asList("part one, ", "part two"));
++        assertEquals(1, grouped.size());
++        assertEquals("part one, part two", grouped.get("MPESA"));
++    }
++
++    @Test
++    public void keepsDifferentSendersSeparate() {
++        Map<String, String> grouped = SmsParts.groupBySender(
++                Arrays.asList("MPESA", "OTHER"), Arrays.asList("a", "b"));
++        assertEquals(2, grouped.size());
++        assertEquals("a", grouped.get("MPESA"));
++        assertEquals("b", grouped.get("OTHER"));
++    }
++
++    @Test
++    public void toleratesNullSenderAndSkipsNullBody() {
++        Map<String, String> grouped = SmsParts.groupBySender(
++                Arrays.asList(null, "MPESA"), Arrays.asList("x", null));
++        assertEquals("x", grouped.get(""));
++        assertTrue(!grouped.containsKey("MPESA"));
++    }
++
++    @Test
++    public void emptyInputGivesEmptyResult() {
++        assertTrue(SmsParts.groupBySender(
++                Collections.<String>emptyList(), Collections.<String>emptyList()).isEmpty());
++    }
++}

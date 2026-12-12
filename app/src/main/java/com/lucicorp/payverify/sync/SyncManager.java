@@ -16,6 +16,7 @@ import com.lucicorp.payverify.data.ExpectedPaymentEntity;
 import com.lucicorp.payverify.data.PaymentEntity;
 import com.lucicorp.payverify.data.PaymentRepository;
 import com.lucicorp.payverify.util.Money;
+import com.lucicorp.payverify.util.PhoneUtils;
 
 import java.util.List;
 import java.util.Locale;
@@ -172,7 +173,9 @@ public final class SyncManager {
                     VerificationResult result = api.verify(
                             payment.transactionId,
                             amount,
-                            payment.payerPhoneMasked,
+                            // LuciCorp compares masked phones as strings, so always
+                            // send the canonical form (e.g. 0788***805).
+                            PhoneUtils.canonicalMask(payment.payerPhoneMasked),
                             candidate.reference);
                     if (result.matched) {
                         repository.updateVerification(
@@ -221,8 +224,10 @@ public final class SyncManager {
         }
 
         String summary = String.format(Locale.getDefault(),
-                "%d expected, %d checked, %d matched, %d mismatch, %d unsupported",
-                expected.size(), checked, matched, mismatched, unsupported);
+                "%d expected, %d checked, %d matched, %d mismatch, %d unsupported, "
+                        + "%d unrecognised",
+                expected.size(), checked, matched, mismatched, unsupported,
+                repository.countUnrecognised());
         return app.getString(R.string.sync_success, summary);
     }
 

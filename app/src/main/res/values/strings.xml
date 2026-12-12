@@ -39,4 +39,11 @@
     <string name="match_no_expected">No expected payment</string>
     <string name="match_failed">Sync failed</string>
     <string name="match_unsupported">Unsupported method</string>
+    <string name="match_outgoing">Outgoing</string>
+    <string name="match_outgoing_fee">Outgoing · fee %1$s</string>
+    <string name="match_unrecognised">Unrecognised</string>
+    <string name="payer_unrecognised">Unrecognised M-Pesa message</string>
+    <string name="recipient_to">To: %1$s</string>
+    <string name="account_label">Acct %1$s</string>
+    <string name="amount_unknown">—</string>
 </resources>

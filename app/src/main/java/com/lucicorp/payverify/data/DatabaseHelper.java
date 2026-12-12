@@ -9,7 +9,7 @@ import android.database.sqlite.SQLiteOpenHelper;
 public final class DatabaseHelper extends SQLiteOpenHelper {
 
     private static final String DATABASE_NAME = "lucipay.db";
-    private static final int DATABASE_VERSION = 3;
+    private static final int DATABASE_VERSION = 4;
 
     public DatabaseHelper(Context context) {
         super(context, DATABASE_NAME, null, DATABASE_VERSION);
@@ -32,7 +32,10 @@ public final class DatabaseHelper extends SQLiteOpenHelper {
                 + "verification_reference TEXT,"
                 + "verification_reason TEXT,"
                 + "verified_millis INTEGER,"
-                + "server_payment_id INTEGER"
+                + "server_payment_id INTEGER,"
+                + "direction TEXT NOT NULL DEFAULT 'IN',"
+                + "account TEXT,"
+                + "transaction_cost_text TEXT"
                 + ")");
         db.execSQL("CREATE INDEX idx_payments_time ON payments(transaction_time_millis)");
         createExpectedTable(db);
@@ -52,6 +55,11 @@ public final class DatabaseHelper extends SQLiteOpenHelper {
         if (oldVersion < 3) {
             addColumnIfMissing(
                     db, "expected_payments", "unsupported", "INTEGER NOT NULL DEFAULT 0");
+        }
+        if (oldVersion < 4) {
+            addColumnIfMissing(db, "payments", "direction", "TEXT NOT NULL DEFAULT 'IN'");
+            addColumnIfMissing(db, "payments", "account", "TEXT");
+            addColumnIfMissing(db, "payments", "transaction_cost_text", "TEXT");
         }
     }
 

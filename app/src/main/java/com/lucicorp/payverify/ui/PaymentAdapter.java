@@ -40,18 +40,46 @@ public class PaymentAdapter extends RecyclerView.Adapter<PaymentAdapter.ViewHold
     @Override
     public void onBindViewHolder(@NonNull ViewHolder holder, int position) {
         PaymentEntity payment = items.get(position);
+        android.content.Context context = holder.itemView.getContext();
+        boolean outgoing = PaymentEntity.DIRECTION_OUT.equals(payment.direction);
+        boolean unrecognised = PaymentEntity.DIRECTION_UNKNOWN.equals(payment.direction);
         holder.transactionId.setText(payment.transactionId);
-        holder.amount.setText(payment.amountText);
+
+        // Holders are recycled, so the amount colour is set on every bind.
+        String amountText = payment.amountText == null ? "" : payment.amountText;
+        if (unrecognised) {
+            holder.amount.setText(amountText.isEmpty()
+                    ? context.getString(R.string.amount_unknown) : amountText);
+            holder.amount.setTextColor(ContextCompat.getColor(context, R.color.text_secondary));
+        } else if (outgoing) {
+            holder.amount.setText("-" + amountText);
+            holder.amount.setTextColor(ContextCompat.getColor(context, R.color.text_primary));
+        } else {
+            holder.amount.setText(amountText);
+            holder.amount.setTextColor(ContextCompat.getColor(context, R.color.accent));
+        }
 
         StringBuilder payer = new StringBuilder();
-        if (payment.payerName != null && !payment.payerName.isEmpty()) {
-            payer.append(payment.payerName);
-        }
-        if (payment.payerPhoneMasked != null && !payment.payerPhoneMasked.isEmpty()) {
-            if (payer.length() > 0) {
-                payer.append("  ");
+        if (unrecognised) {
+            payer.append(context.getString(R.string.payer_unrecognised));
+        } else {
+            if (payment.payerName != null && !payment.payerName.isEmpty()) {
+                payer.append(outgoing
+                        ? context.getString(R.string.recipient_to, payment.payerName)
+                        : payment.payerName);
             }
-            payer.append(payment.payerPhoneMasked);
+            if (payment.payerPhoneMasked != null && !payment.payerPhoneMasked.isEmpty()) {
+                if (payer.length() > 0) {
+                    payer.append("  ");
+                }
+                payer.append(payment.payerPhoneMasked);
+            }
+            if (outgoing && payment.account != null && !payment.account.isEmpty()) {
+                if (payer.length() > 0) {
+                    payer.append("  ");
+                }
+                payer.append(context.getString(R.string.account_label, payment.account));
+            }
         }
         holder.payer.setText(payer.toString());
 
@@ -65,7 +93,18 @@ public class PaymentAdapter extends RecyclerView.Adapter<PaymentAdapter.ViewHold
         int colorRes;
         String label;
         String status = payment.matchStatus;
-        if (PaymentEntity.MATCH_MATCHED.equals(status)) {
+        if (PaymentEntity.DIRECTION_OUT.equals(payment.direction)) {
+            boolean hasFee = payment.transactionCostText != null
+                    && !payment.transactionCostText.isEmpty();
+            label = hasFee
+                    ? holder.itemView.getContext().getString(
+                            R.string.match_outgoing_fee, payment.transactionCostText)
+                    : holder.itemView.getContext().getString(R.string.match_outgoing);
+            colorRes = R.color.text_secondary;
+        } else if (PaymentEntity.DIRECTION_UNKNOWN.equals(payment.direction)) {
+            label = holder.itemView.getContext().getString(R.string.match_unrecognised);
+            colorRes = R.color.text_secondary;
+        } else if (PaymentEntity.MATCH_MATCHED.equals(status)) {
             label = holder.itemView.getContext().getString(R.string.match_matched)
                     + (payment.verificationReference == null || payment.verificationReference.isEmpty()
                     ? "" : " · " + payment.verificationReference);

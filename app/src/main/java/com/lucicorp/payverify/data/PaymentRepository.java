@@ -5,8 +5,10 @@ import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 
+import com.lucicorp.payverify.ParsedSms;
 import com.lucicorp.payverify.api.ExpectedPayment;
 import com.lucicorp.payverify.model.Payment;
+import com.lucicorp.payverify.model.SentPayment;
 import com.lucicorp.payverify.util.Money;
 import com.lucicorp.payverify.util.PhoneUtils;
 
@@ -48,10 +50,79 @@ public final class PaymentRepository {
         return INSTANCE;
     }
 
+    /** Stores whatever the parser classified: incoming, outgoing or unrecognised. */
+    public void insert(ParsedSms parsed) {
+        switch (parsed.kind) {
+            case INCOMING:
+                insert(parsed.incoming);
+                break;
+            case OUTGOING:
+                insertOutgoing(parsed.outgoing);
+                break;
+            default:
+                insertUnrecognised(parsed);
+                break;
+        }
+    }
+
+    public void insertOutgoing(SentPayment payment) {
+        executor.execute(() -> {
+            ContentValues values = new ContentValues();
+            values.put("transaction_id", payment.transactionId());
+            values.put("amount_cents", Money.toCents(payment.amount()));
+            values.put("amount_text", payment.amount().toPlainString());
+            // For outgoing rows the "payer" columns hold the recipient.
+            values.put("payer_name", payment.recipientName());
+            values.put("payer_phone_masked", payment.recipientPhone());
+            values.put("account", payment.account());
+            values.put("transaction_time_millis", payment.transactionTimeMillis());
+            values.put("balance_text", payment.balance().toPlainString());
+            values.put("transaction_cost_text",
+                    payment.transactionCost() == null ? "" : payment.transactionCost().toPlainString());
+            values.put("sms_sender", payment.smsSender());
+            values.put("received_millis", System.currentTimeMillis());
+            values.put("direction", PaymentEntity.DIRECTION_OUT);
+            values.put("match_status", PaymentEntity.MATCH_NOT_APPLICABLE);
+            dbHelper.getWritableDatabase().insertWithOnConflict(
+                    "payments", null, values, SQLiteDatabase.CONFLICT_IGNORE);
+        });
+    }
+
+    /** Keeps only the transaction ID and first amount; the SMS text is never stored. */
+    public void insertUnrecognised(ParsedSms parsed) {
+        executor.execute(() -> {
+            long now = System.currentTimeMillis();
+            ContentValues values = new ContentValues();
+            values.put("transaction_id", parsed.transactionId);
+            values.put("amount_cents", parsed.amount == null ? 0L : Money.toCents(parsed.amount));
+            values.put("amount_text", parsed.amount == null ? "" : parsed.amount.toPlainString());
+            values.put("payer_name", "");
+            values.put("payer_phone_masked", "");
+            values.put("transaction_time_millis", now);
+            values.put("balance_text", "");
+            values.put("sms_sender", parsed.smsSender);
+            values.put("received_millis", now);
+            values.put("direction", PaymentEntity.DIRECTION_UNKNOWN);
+            values.put("match_status", PaymentEntity.MATCH_UNRECOGNISED);
+            dbHelper.getWritableDatabase().insertWithOnConflict(
+                    "payments", null, values, SQLiteDatabase.CONFLICT_IGNORE);
+        });
+    }
+
+    public synchronized int countUnrecognised() {
+        SQLiteDatabase db = dbHelper.getReadableDatabase();
+        try (Cursor cursor = db.rawQuery(
+                "SELECT COUNT(*) FROM payments WHERE direction = ?",
+                new String[]{PaymentEntity.DIRECTION_UNKNOWN})) {
+            return cursor.moveToFirst() ? cursor.getInt(0) : 0;
+        }
+    }
+
     public void insert(Payment payment) {
         executor.execute(() -> {
             SQLiteDatabase db = dbHelper.getWritableDatabase();
             ContentValues values = new ContentValues();
+            values.put("direction", PaymentEntity.DIRECTION_IN);
             values.put("transaction_id", payment.transactionId);
             values.put("amount_cents", Money.toCents(payment.amount));
             values.put("amount_text", payment.amount == null ? "" : payment.amount.toPlainString());
@@ -86,9 +157,10 @@ public final class PaymentRepository {
         SQLiteDatabase db = dbHelper.getReadableDatabase();
         List<PaymentEntity> rows = new ArrayList<>();
         try (Cursor cursor = db.rawQuery(
-                "SELECT * FROM payments WHERE match_status NOT IN (?, ?) "
+                "SELECT * FROM payments WHERE direction = ? AND match_status NOT IN (?, ?) "
                         + "ORDER BY received_millis ASC",
-                new String[]{PaymentEntity.MATCH_MATCHED, PaymentEntity.MATCH_UNSUPPORTED})) {
+                new String[]{PaymentEntity.DIRECTION_IN, PaymentEntity.MATCH_MATCHED,
+                        PaymentEntity.MATCH_UNSUPPORTED})) {
             while (cursor.moveToNext()) {
                 rows.add(map(cursor));
             }
@@ -172,8 +244,9 @@ public final class PaymentRepository {
         ContentValues values = new ContentValues();
         values.put("match_status", PaymentEntity.MATCH_FAILED);
         values.put("verification_reason", reason == null ? "Sync failed" : reason);
-        db.update("payments", values, "match_status NOT IN (?, ?)",
-                new String[]{PaymentEntity.MATCH_MATCHED, PaymentEntity.MATCH_UNSUPPORTED});
+        db.update("payments", values, "direction = ? AND match_status NOT IN (?, ?)",
+                new String[]{PaymentEntity.DIRECTION_IN, PaymentEntity.MATCH_MATCHED,
+                        PaymentEntity.MATCH_UNSUPPORTED});
     }
 
     public synchronized void markExpectedUnsupported(int remoteId) {
@@ -216,6 +289,9 @@ public final class PaymentRepository {
         entity.verificationReason = value(cursor, "verification_reason", "");
         entity.verifiedMillis = cursor.getLong(cursor.getColumnIndexOrThrow("verified_millis"));
         entity.serverPaymentId = cursor.getLong(cursor.getColumnIndexOrThrow("server_payment_id"));
+        entity.direction = value(cursor, "direction", PaymentEntity.DIRECTION_IN);
+        entity.account = value(cursor, "account", "");
+        entity.transactionCostText = value(cursor, "transaction_cost_text", "");
         return entity;
     }
 

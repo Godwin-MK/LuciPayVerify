@@ -103,10 +103,34 @@ The main screen shows sync status and a verification badge on each payment.
 
 ## Current parser support
 
-Only received-money M-Pesa SMS is implemented. Sent/paybill M-Pesa and bank
-transfer formats are deferred until sample messages are provided.
+Messages are accepted only from the sender `MPESA`. Three transaction formats are
+recognised, and every message is classified by direction:
+
+| Direction | Format |
+| --- | --- |
+| Incoming | `You have received Ksh.. from NAME PHONE on ..` |
+| Outgoing to an account | `Ksh.. sent to NAME for account ACCOUNT on ..` |
+| Outgoing to a phone | `Ksh.. sent to NAME PHONE on ..` |
+
+- Outgoing messages are stored locally and shown in the list with an *Outgoing*
+  tag. They are **never** sent for verification.
+- A message that starts with a transaction ID followed by `Confirmed` but matches no
+  known format (for example Pay Bill, till, airtime, withdrawal, reversal) is stored
+  with only its transaction ID and first amount and tagged *Unrecognised*. The count
+  appears in the sync status line. The SMS text is never stored.
+- Multipart SMS are reassembled per sender before parsing.
+- Pay Bill, Buy Goods, airtime, withdrawal and Fuliza formats are deferred until
+  sample messages are provided.
+
+### Payer phone format
+
+LuciCorp compares masked phones as plain strings, so the cashier must enter the
+payer phone at the till as `07XX***XXX` (for example `0788***805`). The app converts
+numbers that arrive unmasked (`788348805`, `0788348805`, `254788348805`) to this
+form before matching and before calling `/payments/verify`. Outgoing recipient
+phones and phone-like accounts are masked the same way before storage.
 
 ## Test results
 
-- Android unit tests: 4 passed (`./gradlew testDebugUnitTest`)
+- Android unit tests: `./gradlew testDebugUnitTest` (parser, phone and SMS-reassembly tests)
 - Backend tests: 33 passed (`pytest -q` in `pharmacore-serverless`)
