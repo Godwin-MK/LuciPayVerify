@@ -3,75 +3,112 @@ package com.lucicorp.payverify;
 import com.lucicorp.payverify.model.Payment;
 
 import java.math.BigDecimal;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Parses the M-Pesa "money received" SMS format.
- *
- * Example:
- * UKL8F4ML9O Confirmed.You have received Ksh1,500.00 from JANE  IRUNGU 0799***215
- * on 21/11/26 at 5:39 PM  New M-PESA balance is Ksh1,528.52. Invest ...
+ * Parses M-Pesa person-to-person SMS confirmations ("received" and "sent").
+ * Both methods return {@code null} when the message is not a recognised,
+ * trusted, well-formed confirmation.
  */
 public final class PaymentParser {
 
-    private static final Pattern MPESA_RECEIVED = Pattern.compile(
-            "^([A-Z0-9]{10})\\s+Confirmed\\.You have received Ksh([\\d,]+\\.\\d{2}) "
-                    + "from (.+?) (\\d{4}\\*{3}\\d{3}) on (\\d{2}/\\d{2}/\\d{2}) "
-                    + "at (\\d{1,2}:\\d{2} [AP]M)\\s+New M-PESA balance is "
-                    + "Ksh([\\d,]+\\.\\d{2})\\.",
-            Pattern.CASE_INSENSITIVE);
+    /** Sender ID of genuine M-Pesa messages. Adjust if your SMS source reports it differently. */
+    static final String EXPECTED_SENDER = "MPESA";
+    private static final int MAX_BODY_LENGTH = 1000;
+    private static final ZoneId EAT = ZoneId.of("Africa/Nairobi");
 
-    private static final DateTimeFormatter DATE_FORMAT =
-            DateTimeFormatter.ofPattern("dd/MM/yy", Locale.US);
-    private static final DateTimeFormatter TIME_FORMAT =
-            DateTimeFormatter.ofPattern("h:mm a", Locale.US);
+    private static final String ID = "([A-Z0-9]{10})";
+    private static final String AMT = "((?:\\d{1,3}(?:,\\d{3})+|\\d+)\\.\\d{2})";
+    private static final String PHONE = "(\\d{4}\\*{3}\\d{3}|\\d{9,12})";
+    private static final String DATE = "(\\d{2}/\\d{2}/\\d{2})";
+    private static final String TIME = "(\\d{1,2}:\\d{2} [AP]M)";
+    private static final String TAIL = " on " + DATE + " at " + TIME
+            + "\\.? New M-PESA balance is Ksh" + AMT + "\\.";
+
+    // groups: 1 id, 2 amount, 3 payer, 4 phone, 5 date, 6 time, 7 balance
+    private static final Pattern RECEIVED = Pattern.compile(
+            "^" + ID + " Confirmed\\.\\s*You have received Ksh" + AMT
+                    + " from (.+?) " + PHONE + TAIL);
+
+    // groups: 1 id, 2 amount, 3 recipient, 4 phone, 5 date, 6 time, 7 balance, 8 cost (optional)
+    private static final Pattern SENT = Pattern.compile(
+            "^" + ID + " Confirmed\\.\\s*Ksh" + AMT + " sent to (.+?) " + PHONE + TAIL
+                    + "(?: Transaction cost, Ksh" + AMT + "\\.)?");
+
+    private static final Pattern WHITESPACE = Pattern.compile("[\\s\\u00A0]+");
+
+    private static final DateTimeFormatter DATE_TIME_FORMAT =
+            DateTimeFormatter.ofPattern("dd/MM/uu h:mm a", Locale.US)
+                    .withResolverStyle(ResolverStyle.STRICT);
 
     private PaymentParser() {
     }
 
-    /**
-     * @return a {@link Payment}, or {@code null} if the body is not a recognised
-     *         M-Pesa money-received message.
-     */
     public static Payment parse(String smsSender, String body) {
-        if (body == null || body.trim().isEmpty()) {
+        String text = normalise(smsSender, body);
+        if (text == null) {
             return null;
         }
-
-        // Collapse the irregular double spaces used in names and between sentences.
-        String normalised = body.trim().replaceAll("\\s+", " ");
-        Matcher matcher = MPESA_RECEIVED.matcher(normalised);
-        // The SMS continues with a promotional tail after the balance, so match
-        // the payment prefix rather than requiring the whole body to match.
-        if (!matcher.find()) {
+        Matcher m = RECEIVED.matcher(text);
+        if (!m.lookingAt()) {
             return null;
         }
-
         try {
-            String transactionId = matcher.group(1).toUpperCase(Locale.US);
-            BigDecimal amount = money(matcher.group(2));
-            String payerName = matcher.group(3).trim();
-            String payerPhoneMasked = matcher.group(4);
-            LocalDate date = LocalDate.parse(matcher.group(5), DATE_FORMAT);
-            LocalTime time = LocalTime.parse(matcher.group(6), TIME_FORMAT);
-            BigDecimal balance = money(matcher.group(7));
-
-            LocalDateTime dateTime = LocalDateTime.of(date, time);
-            long epochMillis = dateTime.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
-
-            return new Payment(transactionId, amount, payerName, payerPhoneMasked,
-                    epochMillis, balance, smsSender);
+            BigDecimal amount = money(m.group(2));
+            if (amount.signum() <= 0) {
+                return null;
+            }
+            return new Payment(m.group(1), amount, m.group(3), m.group(4),
+                    epochMillis(m.group(5), m.group(6)), money(m.group(7)), smsSender);
         } catch (DateTimeParseException | NumberFormatException e) {
             return null;
         }
+    }
+
+    public static SentPayment parseSent(String smsSender, String body) {
+        String text = normalise(smsSender, body);
+        if (text == null) {
+            return null;
+        }
+        Matcher m = SENT.matcher(text);
+        if (!m.lookingAt()) {
+            return null;
+        }
+        try {
+            BigDecimal amount = money(m.group(2));
+            if (amount.signum() <= 0) {
+                return null;
+            }
+            BigDecimal cost = m.group(8) == null ? null : money(m.group(8));
+            return new SentPayment(m.group(1), amount, m.group(3), m.group(4),
+                    epochMillis(m.group(5), m.group(6)), money(m.group(7)), cost, smsSender);
+        } catch (DateTimeParseException | NumberFormatException e) {
+            return null;
+        }
+    }
+
+    /** Returns the whitespace-normalised body, or null if the sender or body is unacceptable. */
+    private static String normalise(String smsSender, String body) {
+        if (smsSender == null || !EXPECTED_SENDER.equalsIgnoreCase(smsSender.trim())) {
+            return null;
+        }
+        if (body == null || body.length() > MAX_BODY_LENGTH) {
+            return null;
+        }
+        String text = WHITESPACE.matcher(body).replaceAll(" ").trim();
+        return text.isEmpty() ? null : text;
+    }
+
+    private static long epochMillis(String date, String time) {
+        return LocalDateTime.parse(date + " " + time, DATE_TIME_FORMAT)
+                .atZone(EAT).toInstant().toEpochMilli();
     }
 
     private static BigDecimal money(String value) {
