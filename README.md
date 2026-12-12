@@ -1,6 +1,6 @@
 # LuciPay Verify
 
-Android app for the Safaricom Neon Ultra 2 that reads incoming M-Pesa payment
+An android app that reads incoming M-Pesa payment
 SMS, stores only the extracted fields, and verifies them against LuciCorp
 expected payments.
 
